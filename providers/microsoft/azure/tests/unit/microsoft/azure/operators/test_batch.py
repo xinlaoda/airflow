@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 from azure.batch import BatchClient, models as batch_models
+from azure.core.exceptions import ResourceExistsError
 
 from airflow.models import Connection
 from airflow.providers.common.compat.sdk import TaskDeferred
@@ -234,6 +235,25 @@ class TestAzureBatchOperator:
         self.batch_client.create_pool.assert_called()
         self.batch_client.create_job.assert_called()
         self.batch_client.create_task.assert_called()
+
+    @pytest.mark.parametrize("running_count", [1, 10])
+    @mock.patch("airflow.providers.microsoft.azure.hooks.batch.time", autospec=True)
+    def test_submit_to_busy_pool_after_startup(self, mock_time, running_count):
+        self.operator.target_dedicated_nodes = 10
+        self.batch_client.create_pool.side_effect = ResourceExistsError("Pool already exists")
+        self.batch_client.get_pool.return_value = mock.Mock(
+            spec=batch_models.BatchPool, id=BATCH_POOL_ID, target_dedicated_nodes=10, resize_errors=None
+        )
+        running = mock.Mock(spec=batch_models.BatchNode, state=batch_models.BatchNodeState.RUNNING)
+        idle = mock.Mock(spec=batch_models.BatchNode, state=batch_models.BatchNodeState.IDLE)
+        starting = mock.Mock(spec=batch_models.BatchNode, state=batch_models.BatchNodeState.STARTING)
+        ready = [running] * running_count + [idle] * (10 - running_count)
+        self.batch_client.list_nodes.side_effect = [[*ready[:-1], starting], ready]
+
+        self.operator.execute(None)
+
+        mock_time.sleep.assert_called_once()
+        self.batch_client.create_task.assert_called_once_with(BATCH_JOB_ID, mock.ANY)
 
     @mock.patch.object(AzureBatchHook, "wait_for_all_node_state", autospec=True)
     def test_execute_with_failures(self, wait_mock):

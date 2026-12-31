@@ -24,6 +24,10 @@ AzureBatchOperator
 Use the
 :class:`~airflow.providers.microsoft.azure.operators.batch.AzureBatchOperator` to trigger a task on Azure Batch
 
+The operator waits for nodes to finish starting, but does not wait for running
+tasks to finish before submitting a new task. If all slots are busy, Azure Batch
+queues the new task until capacity is available.
+
 Below is an example of using this operator to trigger a task on Azure Batch
 
 .. exampleinclude:: /../tests/system/microsoft/azure/example_azure_batch_operator.py

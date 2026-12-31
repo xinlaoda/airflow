@@ -274,13 +274,14 @@ class AzureBatchOperator(BaseOperator):
         )
         self.hook.create_pool(pool)
 
-        # Wait for nodes to reach complete state
+        # Azure Batch can queue tasks while other tasks are running on the pool.
         self.hook.wait_for_all_node_state(
             self.batch_pool_id,
             {
                 batch_models.BatchNodeState.START_TASK_FAILED,
                 batch_models.BatchNodeState.UNUSABLE,
                 batch_models.BatchNodeState.IDLE,
+                batch_models.BatchNodeState.RUNNING,
             },
         )
         # Create job if not already exist
