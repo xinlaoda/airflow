@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 from azure.batch import BatchClient, models as batch_models
+from azure.core.exceptions import ResourceNotFoundError
 
 from airflow.models import Connection
 from airflow.providers.common.compat.sdk import TaskDeferred
@@ -226,6 +227,89 @@ class TestAzureBatchOperator:
         self.batch_client.create_pool.assert_called()
         self.batch_client.create_job.assert_called()
         self.batch_client.create_task.assert_called()
+
+    @pytest.mark.parametrize("deferrable", [False, True])
+    def test_use_existing_pool(self, deferrable):
+        operator = AzureBatchOperator(
+            task_id=TASK_ID,
+            azure_batch_conn_id=self.test_vm_conn_id,
+            batch_pool_id=BATCH_POOL_ID,
+            batch_job_id=BATCH_JOB_ID,
+            batch_task_id=BATCH_TASK_ID,
+            batch_task_command_line="echo hello",
+            use_existing_pool=True,
+            deferrable=deferrable,
+        )
+        if deferrable:
+            with pytest.raises(TaskDeferred) as exc:
+                operator.execute(None)
+            assert exc.value.trigger.job_id == BATCH_JOB_ID
+            operator.execute_complete(context={}, event={"status": "success"})
+        else:
+            operator.execute(None)
+            self.batch_client.list_tasks.assert_called_once_with(BATCH_JOB_ID)
+
+        self.batch_client.get_pool.assert_called_once_with(BATCH_POOL_ID)
+        self.batch_client.create_pool.assert_not_called()
+        self.batch_client.update_pool.assert_not_called()
+        self.batch_client.list_nodes.assert_not_called()
+        self.batch_client.begin_delete_pool.assert_not_called()
+        assert self.batch_client.create_job.call_args.args[0].pool_info.pool_id == BATCH_POOL_ID
+        self.batch_client.create_task.assert_called_once_with(BATCH_JOB_ID, mock.ANY)
+
+    def test_missing_existing_pool_stops_before_submission(self):
+        self.operator.use_existing_pool = True
+        self.batch_client.get_pool.side_effect = ResourceNotFoundError("Pool not found")
+        with pytest.raises(ResourceNotFoundError, match="Pool not found"):
+            self.operator.execute(None)
+        self.batch_client.create_pool.assert_not_called()
+        self.batch_client.create_job.assert_not_called()
+        self.batch_client.create_task.assert_not_called()
+
+    def test_cannot_delete_existing_pool(self):
+        self.operator.use_existing_pool = True
+        self.operator.should_delete_pool = True
+        with pytest.raises(ValueError, match="should_delete_pool"):
+            self.operator.execute(None)
+        self.batch_client.get_pool.assert_not_called()
+        self.operator.clean_up(pool_id=BATCH_POOL_ID)
+        self.batch_client.begin_delete_pool.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("pool_args", "error"),
+        [
+            ({"use_existing_pool": True, "batch_pool_id": ""}, AzureBatchRequiredParametersMissingError),
+            (
+                {"use_existing_pool": True, "batch_task_command_line": ""},
+                AzureBatchRequiredParametersMissingError,
+            ),
+            (
+                {
+                    "use_existing_pool": True,
+                    "batch_job_release_task": batch_models.BatchJobReleaseTask(command_line="echo done"),
+                },
+                AzureBatchJobPreparationTaskMissingError,
+            ),
+            ({"vm_node_agent_sku_id": "node-agent"}, AzureBatchRequiredParametersMissingError),
+            ({"batch_pool_vm_size": BATCH_VM_SIZE}, AzureBatchVmImageSpecIncompleteError),
+        ],
+    )
+    def test_validate_pool_mode(self, pool_args, error):
+        args = {
+            "batch_pool_id": BATCH_POOL_ID,
+            "batch_task_command_line": "echo hello",
+            "vm_publisher": self.test_vm_publisher,
+            "vm_offer": self.test_vm_offer,
+            "vm_sku": self.test_vm_sku,
+            "target_dedicated_nodes": 1,
+        }
+        operator = AzureBatchOperator(
+            task_id=TASK_ID, batch_job_id=BATCH_JOB_ID, batch_task_id=BATCH_TASK_ID, **(args | pool_args)
+        )
+        with pytest.raises(error):
+            operator.execute(None)
+        self.batch_client.get_pool.assert_not_called()
+        self.batch_client.create_pool.assert_not_called()
 
     @mock.patch.object(AzureBatchHook, "wait_for_all_node_state", autospec=True)
     def test_execute_auto_scale(self, wait_mock):

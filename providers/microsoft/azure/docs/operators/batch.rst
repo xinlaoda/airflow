@@ -32,6 +32,13 @@ Below is an example of using this operator to trigger a task on Azure Batch
     :start-after: [START howto_azure_batch_operator]
     :end-before: [END howto_azure_batch_operator]
 
+To submit work to a pool managed outside Airflow, set ``use_existing_pool=True``.
+Provide ``batch_pool_id``, ``batch_job_id``, ``batch_task_id`` and ``batch_task_command_line``.
+The operator checks that the pool exists before submitting work. It ignores pool creation
+settings such as the VM size, image and node count, and does not wait for idle nodes.
+This works in both synchronous and deferrable mode. Do not set ``should_delete_pool=True``
+when reusing a pool.
+
 Below is an example of using this operator to trigger a task on Azure Batch with the deferrable flag,
 so that polling for job/task completion occurs on the Airflow Triggerer.
 

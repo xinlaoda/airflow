@@ -47,7 +47,9 @@ class AzureBatchOperator(BaseOperator):
     Executes a job on Azure Batch Service.
 
     :param batch_pool_id: A string that uniquely identifies the Pool within the Account.
-    :param batch_pool_vm_size: The size of virtual machines in the Pool
+    :param use_existing_pool: Require an existing pool. Skip pool creation and node readiness checks.
+        Cannot be combined with ``should_delete_pool=True``.
+    :param batch_pool_vm_size: The size of virtual machines in the Pool. Required when creating a pool.
     :param batch_job_id: A string that uniquely identifies the Job within the Account.
     :param batch_task_command_line: The command line of the Task
     :param batch_task_id: A string that uniquely identifies the task within the Job.
@@ -97,7 +99,7 @@ class AzureBatchOperator(BaseOperator):
     :param vm_sku: The name of the virtual machine sku to use
     :param vm_version: The version of the virtual machine
     :param vm_version: str | None
-    :param vm_node_agent_sku_id: The node agent sku id of the virtual machine
+    :param vm_node_agent_sku_id: The node agent sku id of the virtual machine. Required when creating a pool.
     :param timeout: The amount of time to wait for the job to complete in minutes. Default is 25
     :param should_delete_job: Whether to delete job after execution. Default is False
     :param should_delete_pool: Whether to delete pool after execution of jobs. Default is False
@@ -121,11 +123,12 @@ class AzureBatchOperator(BaseOperator):
         self,
         *,
         batch_pool_id: str,
-        batch_pool_vm_size: str,
         batch_job_id: str,
         batch_task_command_line: str,
         batch_task_id: str,
-        vm_node_agent_sku_id: str,
+        use_existing_pool: bool = False,
+        batch_pool_vm_size: str = "",
+        vm_node_agent_sku_id: str = "",
         vm_publisher: str | None = None,
         vm_offer: str | None = None,
         sku_starts_with: str | None = None,
@@ -158,6 +161,7 @@ class AzureBatchOperator(BaseOperator):
     ) -> None:
         super().__init__(**kwargs)
         self.batch_pool_id = batch_pool_id
+        self.use_existing_pool = use_existing_pool
         self.batch_pool_vm_size = batch_pool_vm_size
         self.batch_job_id = batch_job_id
         self.batch_task_id = batch_task_id
@@ -197,7 +201,7 @@ class AzureBatchOperator(BaseOperator):
         """Create and return an AzureBatchHook (cached)."""
         return AzureBatchHook(self.azure_batch_conn_id)
 
-    def _check_inputs(self) -> Any:
+    def _check_pool_inputs(self) -> None:
         if not self.vm_publisher:
             raise AzureBatchVmPublisherMissingError("You must specify vm_publisher")
 
@@ -234,6 +238,16 @@ class AzureBatchOperator(BaseOperator):
                 raise AzureBatchAutoScaleFormulaMissingError(
                     "The auto_scale_formula is required when enable_auto_scale is set"
                 )
+        if not self.batch_pool_vm_size:
+            raise AzureBatchRequiredParametersMissingError("You must specify batch_pool_vm_size")
+
+    def _check_inputs(self) -> None:
+        if self.use_existing_pool:
+            if self.should_delete_pool:
+                raise ValueError("use_existing_pool and should_delete_pool cannot both be enabled")
+        else:
+            self._check_pool_inputs()
+
         if self.batch_job_release_task and not self.batch_job_preparation_task:
             raise AzureBatchJobPreparationTaskMissingError(
                 "A batch_job_release_task cannot be specified without also "
@@ -243,7 +257,6 @@ class AzureBatchOperator(BaseOperator):
             [
                 self.batch_pool_id,
                 self.batch_job_id,
-                self.batch_pool_vm_size,
                 self.batch_task_id,
                 self.batch_task_command_line,
             ]
@@ -252,8 +265,10 @@ class AzureBatchOperator(BaseOperator):
                 "Some required parameters are missing.Please you must set all the required parameters. "
             )
 
-    def execute(self, context: Context) -> None:
-        self._check_inputs()
+    def _prepare_pool(self) -> None:
+        if self.use_existing_pool:
+            self.hook.connection.get_pool(self.batch_pool_id)
+            return
 
         pool = self.hook.configure_pool(
             pool_id=self.batch_pool_id,
@@ -283,6 +298,11 @@ class AzureBatchOperator(BaseOperator):
                 batch_models.BatchNodeState.IDLE,
             },
         )
+
+    def execute(self, context: Context) -> None:
+        self._check_inputs()
+        self._prepare_pool()
+
         # Create job if not already exist
         job = self.hook.configure_job(
             job_id=self.batch_job_id,
@@ -307,13 +327,15 @@ class AzureBatchOperator(BaseOperator):
         self.hook.add_single_task_to_job(job_id=self.batch_job_id, task=task)
 
         if self.deferrable:
-            # Pre-deferral check (node readiness is already enforced by wait_for_all_node_state above)
-            current_pool = self.hook.connection.get_pool(self.batch_pool_id)
-            if current_pool.resize_errors:
-                raise RuntimeError(f"Pool resize errors: {current_pool.resize_errors}")
+            if not self.use_existing_pool:
+                current_pool = self.hook.connection.get_pool(self.batch_pool_id)
+                if current_pool.resize_errors:
+                    raise RuntimeError(f"Pool resize errors: {current_pool.resize_errors}")
 
-            nodes = list(self.hook.connection.list_nodes(self.batch_pool_id))
-            self.log.debug("Deferral pre-check: %d nodes present in pool %s", len(nodes), self.batch_pool_id)
+                nodes = list(self.hook.connection.list_nodes(self.batch_pool_id))
+                self.log.debug(
+                    "Deferral pre-check: %d nodes present in pool %s", len(nodes), self.batch_pool_id
+                )
             end_time = time.time() + (self.timeout * 60)
 
             self.defer(
@@ -392,6 +414,6 @@ class AzureBatchOperator(BaseOperator):
         if job_id:
             self.log.info("Deleting job: %s", job_id)
             self.hook.connection.begin_delete_job(job_id).result()
-        if pool_id:
+        if pool_id and not self.use_existing_pool:
             self.log.info("Deleting pool: %s", pool_id)
             self.hook.connection.begin_delete_pool(pool_id).result()
