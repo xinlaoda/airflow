@@ -41,6 +41,19 @@ so that polling for job/task completion occurs on the Airflow Triggerer.
       :start-after: [START howto_azure_batch_operator_with_deferrable_flag]
       :end-before: [END howto_azure_batch_operator_with_deferrable_flag]
 
+Monitoring a single task in a shared job
+----------------------------------------
+
+By default, the operator waits for all tasks in ``batch_job_id``. For a shared job,
+set ``wait_for_task_only=True`` to monitor only ``batch_task_id``. Use a unique task ID
+for each independent submission. Other tasks can still be running or have failed when
+this task succeeds. A missing task, a failed or unknown result, or a timeout fails the
+Airflow task.
+
+In this mode, leave ``should_delete_job`` and ``should_delete_pool`` disabled.
+Cancellation targets only a task created by this submission. If the task already
+exists, the operator monitors it but does not terminate it. Cancellation while
+deferred requires an Airflow version that supports trigger ``on_kill``.
 
 Reference
 ---------

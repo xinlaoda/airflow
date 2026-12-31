@@ -22,6 +22,7 @@ from unittest.mock import PropertyMock
 
 import pytest
 from azure.batch import BatchClient, models as batch_models
+from azure.core.exceptions import ResourceNotFoundError
 
 from airflow.models import Connection
 from airflow.providers.microsoft.azure.hooks.batch import AzureBatchHook
@@ -250,7 +251,7 @@ class TestAzureBatchHook:
     def test_add_single_task_to_job(self, mock_batch):
         hook = AzureBatchHook(azure_batch_conn_id=self.test_vm_conn_id)
         task = hook.configure_task(task_id="mytask", command_line="echo hello")
-        hook.add_single_task_to_job(job_id="myjob", task=task)
+        assert hook.add_single_task_to_job(job_id="myjob", task=task) is None
         assert isinstance(task, batch_models.BatchTaskCreateOptions)
         hook.connection.create_task.assert_called_once_with("myjob", task)
 
@@ -259,6 +260,51 @@ class TestAzureBatchHook:
         hook = AzureBatchHook(azure_batch_conn_id=self.test_cloud_conn_id)
         with pytest.raises(TimeoutError):
             hook.wait_for_job_tasks_to_complete("myjob", -1)
+
+    @mock.patch(f"{MODULE}.monotonic", autospec=True, side_effect=[0, 0, 60])
+    @mock.patch(f"{MODULE}.time", autospec=True)
+    @mock.patch(f"{MODULE}.BatchClient", autospec=True)
+    def test_wait_for_one_task_timeout(self, mock_batch, mock_time, mock_monotonic):
+        hook = AzureBatchHook(azure_batch_conn_id=self.test_cloud_conn_id)
+        hook.connection.get_task.return_value = batch_models.BatchTask({"id": "mine", "state": "running"})
+
+        with pytest.raises(TimeoutError):
+            hook.wait_for_job_tasks_to_complete("myjob", timeout=1, task_id="mine")
+
+        hook.connection.get_task.assert_called_once_with("myjob", "mine")
+        hook.connection.list_tasks.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("response", "error"),
+        [
+            (ResourceNotFoundError("No such task"), ResourceNotFoundError),
+            (None, RuntimeError),
+            (
+                batch_models.BatchTask({"state": "completed", "executionInfo": {"result": "success"}}),
+                RuntimeError,
+            ),
+            (
+                batch_models.BatchTask(
+                    {"id": "other", "state": "completed", "executionInfo": {"result": "success"}}
+                ),
+                RuntimeError,
+            ),
+            (batch_models.BatchTask({"id": "mine", "state": "completed"}), RuntimeError),
+            (
+                batch_models.BatchTask(
+                    {"id": "mine", "state": "completed", "executionInfo": {"result": "unknown"}}
+                ),
+                RuntimeError,
+            ),
+        ],
+    )
+    @mock.patch(f"{MODULE}.BatchClient", autospec=True)
+    def test_wait_for_one_task_requires_its_result(self, mock_batch, response, error):
+        hook = AzureBatchHook(azure_batch_conn_id=self.test_cloud_conn_id)
+        hook.connection.get_task.side_effect = [response]
+        with pytest.raises(error):
+            hook.wait_for_job_tasks_to_complete("myjob", timeout=1, task_id="mine")
+        hook.connection.list_tasks.assert_not_called()
 
     @mock.patch(f"{MODULE}.BatchClient", autospec=True)
     def test_wait_for_all_task_to_complete_all_success(self, mock_batch):

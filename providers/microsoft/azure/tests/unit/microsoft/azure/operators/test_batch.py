@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 from azure.batch import BatchClient, models as batch_models
+from azure.core.exceptions import ResourceExistsError
 
 from airflow.models import Connection
 from airflow.providers.common.compat.sdk import TaskDeferred
@@ -301,6 +302,87 @@ class TestAzureBatchOperator:
         with pytest.raises(AzureBatchJobPreparationTaskMissingError) as ctx:
             self.operator_release_without_preparation.execute(None)
         assert "batch_job_preparation_task" in str(ctx.value)
+
+    @pytest.fixture
+    def shared_job_operator(self):
+        self.batch_client.get_pool.return_value = mock.Mock(
+            spec=batch_models.BatchPool, id=BATCH_POOL_ID, target_dedicated_nodes=1, resize_errors=None
+        )
+        self.batch_client.list_nodes.return_value = [
+            mock.Mock(spec=batch_models.BatchNode, state=batch_models.BatchNodeState.IDLE)
+        ]
+        return AzureBatchOperator(
+            task_id=TASK_ID,
+            azure_batch_conn_id=self.test_vm_conn_id,
+            batch_pool_id=BATCH_POOL_ID,
+            batch_pool_vm_size=BATCH_VM_SIZE,
+            vm_publisher=self.test_vm_publisher,
+            vm_offer=self.test_vm_offer,
+            vm_sku=self.test_vm_sku,
+            vm_node_agent_sku_id=self.test_node_agent_sku,
+            target_dedicated_nodes=1,
+            batch_job_id=BATCH_JOB_ID,
+            batch_task_id=BATCH_TASK_ID,
+            batch_task_command_line="echo hello",
+            wait_for_task_only=True,
+            deferrable=False,
+        )
+
+    @pytest.mark.parametrize("result", ["success", "failure"])
+    @mock.patch("airflow.providers.microsoft.azure.hooks.batch.time", autospec=True)
+    def test_wait_for_task_only(self, mock_time, shared_job_operator, result):
+        self.batch_client.create_task.side_effect = ResourceExistsError("Task already exists")
+        self.batch_client.list_tasks.side_effect = AssertionError("Must not poll other tasks in a shared job")
+        self.batch_client.get_task.side_effect = [
+            batch_models.BatchTask({"id": BATCH_TASK_ID.lower(), "state": "running"}),
+            batch_models.BatchTask(
+                {"id": BATCH_TASK_ID.lower(), "state": "completed", "executionInfo": {"result": result}}
+            ),
+        ]
+
+        if result == "failure":
+            with pytest.raises(RuntimeError, match=BATCH_TASK_ID):
+                shared_job_operator.execute(None)
+        else:
+            shared_job_operator.execute(None)
+
+        assert self.batch_client.get_task.call_args_list == [mock.call(BATCH_JOB_ID, BATCH_TASK_ID)] * 2
+        self.batch_client.list_tasks.assert_not_called()
+
+    @pytest.mark.parametrize("option", ["should_delete_job", "should_delete_pool"])
+    def test_wait_for_task_only_rejects_cleanup(self, shared_job_operator, option):
+        setattr(shared_job_operator, option, True)
+        with pytest.raises(ValueError, match="wait_for_task_only"):
+            shared_job_operator.execute(None)
+        self.batch_client.create_pool.assert_not_called()
+        self.batch_client.create_job.assert_not_called()
+        with pytest.raises(ValueError, match="wait_for_task_only"):
+            shared_job_operator.execute_complete(context={}, event={"status": "success"})
+        self.batch_client.begin_delete_job.assert_not_called()
+        self.batch_client.begin_delete_pool.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("already_exists", [False, True])
+    async def test_kill_only_own_task(self, shared_job_operator, already_exists):
+        shared_job_operator.deferrable = True
+        shared_job_operator.on_kill()
+        self.batch_client.terminate_task.assert_not_called()
+        if already_exists:
+            self.batch_client.create_task.side_effect = ResourceExistsError("Task already exists")
+
+        with pytest.raises(TaskDeferred) as exc:
+            shared_job_operator.execute(None)
+        _, kwargs = exc.value.trigger.serialize()
+        restored = AzureBatchTrigger(**kwargs)
+        assert restored.batch_task_id == BATCH_TASK_ID
+
+        expected = [] if already_exists else [mock.call(BATCH_JOB_ID, BATCH_TASK_ID)]
+        shared_job_operator.on_kill()
+        assert self.batch_client.terminate_task.call_args_list == expected
+        self.batch_client.terminate_task.reset_mock()
+        await restored.on_kill()
+        assert self.batch_client.terminate_task.call_args_list == expected
+        self.batch_client.begin_terminate_job.assert_not_called()
 
     def test_cleaning_works(self):
         self.operator.clean_up(job_id="myjob")

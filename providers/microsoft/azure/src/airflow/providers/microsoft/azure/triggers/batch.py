@@ -36,6 +36,8 @@ class AzureBatchTrigger(BaseTrigger):
     :param azure_batch_conn_id: Azure Batch connection id.
     :param end_time: Absolute timeout deadline as determined using ``time.time()``.
     :param poll_interval: Poll interval in seconds.
+    :param batch_task_id: If set, monitor only this Azure Batch task.
+    :param task_created: Whether the operator created this task and can terminate it on cancellation.
     """
 
     def __init__(
@@ -44,6 +46,8 @@ class AzureBatchTrigger(BaseTrigger):
         azure_batch_conn_id: str,
         end_time: float,
         poll_interval: int = 30,
+        batch_task_id: str | None = None,
+        task_created: bool = False,
     ):
         super().__init__()
 
@@ -51,18 +55,32 @@ class AzureBatchTrigger(BaseTrigger):
         self.azure_batch_conn_id = azure_batch_conn_id
         self.end_time = end_time
         self.poll_interval = poll_interval
+        self.batch_task_id = batch_task_id
+        self.task_created = task_created
 
     def serialize(self) -> tuple[str, dict[str, Any]]:
         """Serialize trigger arguments and classpath."""
-        return (
-            f"{self.__class__.__module__}.{self.__class__.__name__}",
-            {
-                "job_id": self.job_id,
-                "azure_batch_conn_id": self.azure_batch_conn_id,
-                "end_time": self.end_time,
-                "poll_interval": self.poll_interval,
-            },
-        )
+        kwargs: dict[str, Any] = {
+            "job_id": self.job_id,
+            "azure_batch_conn_id": self.azure_batch_conn_id,
+            "end_time": self.end_time,
+            "poll_interval": self.poll_interval,
+        }
+        if self.batch_task_id is not None:
+            kwargs.update(batch_task_id=self.batch_task_id, task_created=self.task_created)
+        return f"{self.__class__.__module__}.{self.__class__.__name__}", kwargs
+
+    async def on_kill(self) -> None:
+        """Terminate only a task created by this operator, never a pre-existing task or the job."""
+        if self.batch_task_id is not None and self.task_created:
+            hook = AzureBatchHook(azure_batch_conn_id=self.azure_batch_conn_id)
+            await asyncio.to_thread(hook.terminate_task, self.job_id, self.batch_task_id)
+
+    @property
+    def _target(self) -> str:
+        if self.batch_task_id is not None:
+            return f"Azure Batch task {self.batch_task_id} in job {self.job_id}"
+        return f"Azure Batch job {self.job_id}"
 
     def _get_incomplete_tasks(
         self,
@@ -103,7 +121,7 @@ class AzureBatchTrigger(BaseTrigger):
             return TriggerEvent(
                 {
                     "status": "error",
-                    "message": f"Azure Batch job {self.job_id} failed.",
+                    "message": f"{self._target} failed.",
                     "job_id": self.job_id,
                     "failed_tasks": failed_tasks,
                 }
@@ -112,7 +130,7 @@ class AzureBatchTrigger(BaseTrigger):
         return TriggerEvent(
             {
                 "status": "success",
-                "message": f"Azure Batch job {self.job_id} completed successfully.",
+                "message": f"{self._target} completed successfully.",
                 "job_id": self.job_id,
             }
         )
@@ -125,7 +143,7 @@ class AzureBatchTrigger(BaseTrigger):
 
         try:
             while time.time() <= self.end_time:
-                tasks = await asyncio.to_thread(lambda: list(hook.connection.list_tasks(self.job_id)))
+                tasks = await asyncio.to_thread(hook.get_job_tasks, self.job_id, self.batch_task_id)
 
                 event = self._build_trigger_event(tasks)
 
@@ -136,9 +154,9 @@ class AzureBatchTrigger(BaseTrigger):
                 incomplete_tasks = self._get_incomplete_tasks(tasks)
 
                 self.log.info(
-                    "Azure Batch job %s still running. Incomplete tasks: %s. Sleeping %s seconds.",
-                    self.job_id,
-                    incomplete_tasks,
+                    "%s still running. Incomplete tasks: %s. Sleeping %s seconds.",
+                    self._target,
+                    [task.id for task in incomplete_tasks],
                     self.poll_interval,
                 )
 
@@ -146,7 +164,7 @@ class AzureBatchTrigger(BaseTrigger):
 
             # Final check before timeout event in case job completed
             # during the last sleep interval.
-            tasks = await asyncio.to_thread(lambda: list(hook.connection.list_tasks(self.job_id)))
+            tasks = await asyncio.to_thread(hook.get_job_tasks, self.job_id, self.batch_task_id)
 
             event = self._build_trigger_event(tasks)
 
@@ -157,7 +175,7 @@ class AzureBatchTrigger(BaseTrigger):
             yield TriggerEvent(
                 {
                     "status": "timeout",
-                    "message": f"Timeout waiting for Azure Batch job {self.job_id}.",
+                    "message": f"Timeout waiting for {self._target}.",
                     "job_id": self.job_id,
                 }
             )

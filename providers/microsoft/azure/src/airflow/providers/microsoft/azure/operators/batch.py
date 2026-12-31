@@ -51,6 +51,8 @@ class AzureBatchOperator(BaseOperator):
     :param batch_job_id: A string that uniquely identifies the Job within the Account.
     :param batch_task_command_line: The command line of the Task
     :param batch_task_id: A string that uniquely identifies the task within the Job.
+    :param wait_for_task_only: Wait only for ``batch_task_id`` instead of all tasks in the job.
+        Job and pool deletion are not allowed in this mode.
     :param batch_pool_display_name: The display name for the Pool.
         The display name need not be unique
     :param batch_job_display_name: The display name for the Job.
@@ -126,6 +128,7 @@ class AzureBatchOperator(BaseOperator):
         batch_task_command_line: str,
         batch_task_id: str,
         vm_node_agent_sku_id: str,
+        wait_for_task_only: bool = False,
         vm_publisher: str | None = None,
         vm_offer: str | None = None,
         sku_starts_with: str | None = None,
@@ -161,6 +164,8 @@ class AzureBatchOperator(BaseOperator):
         self.batch_pool_vm_size = batch_pool_vm_size
         self.batch_job_id = batch_job_id
         self.batch_task_id = batch_task_id
+        self.wait_for_task_only = wait_for_task_only
+        self._submitted_task: tuple[str, str] | None = None
         self.batch_task_command_line = batch_task_command_line
         self.batch_pool_display_name = batch_pool_display_name
         self.batch_job_display_name = batch_job_display_name
@@ -253,6 +258,11 @@ class AzureBatchOperator(BaseOperator):
             )
 
     def execute(self, context: Context) -> None:
+        self._submitted_task = None
+        if self.wait_for_task_only and (self.should_delete_job or self.should_delete_pool):
+            raise ValueError(
+                "wait_for_task_only cannot be combined with should_delete_job or should_delete_pool"
+            )
         self._check_inputs()
 
         pool = self.hook.configure_pool(
@@ -303,8 +313,11 @@ class AzureBatchOperator(BaseOperator):
             output_files=self.batch_task_output_files,
             user_identity=self.batch_task_user_identity,
         )
-        # Add task to job
-        self.hook.add_single_task_to_job(job_id=self.batch_job_id, task=task)
+        task_id = self.batch_task_id if self.wait_for_task_only else None
+        if task_id is None:
+            self.hook.add_single_task_to_job(job_id=self.batch_job_id, task=task)
+        elif self.hook.create_task_if_not_exists(job_id=self.batch_job_id, task=task):
+            self._submitted_task = (self.batch_job_id, task_id)
 
         if self.deferrable:
             # Pre-deferral check (node readiness is already enforced by wait_for_all_node_state above)
@@ -323,9 +336,18 @@ class AzureBatchOperator(BaseOperator):
                     azure_batch_conn_id=self.azure_batch_conn_id,
                     end_time=end_time,
                     poll_interval=self.poll_interval,
+                    batch_task_id=task_id,
+                    task_created=self._submitted_task is not None,
                 ),
                 method_name="execute_complete",
             )
+            return
+
+        if task_id is not None:
+            if self.hook.wait_for_job_tasks_to_complete(
+                job_id=self.batch_job_id, timeout=self.timeout, task_id=task_id
+            ):
+                raise RuntimeError(f"Azure Batch task {task_id} in job {self.batch_job_id} failed.")
             return
 
         # Wait for tasks to complete
@@ -378,6 +400,10 @@ class AzureBatchOperator(BaseOperator):
                 self.clean_up(pool_id=self.batch_pool_id)
 
     def on_kill(self) -> None:
+        if self.wait_for_task_only:
+            if self._submitted_task is not None:
+                self.hook.terminate_task(*self._submitted_task)
+            return
         self.hook.connection.begin_terminate_job(self.batch_job_id).result()
         self.log.info("Azure Batch job (%s) terminated", self.batch_job_id)
 
@@ -389,6 +415,8 @@ class AzureBatchOperator(BaseOperator):
         :param job_id: The id of the job to delete
 
         """
+        if self.wait_for_task_only:
+            raise ValueError("Cannot delete a job or pool when wait_for_task_only is enabled")
         if job_id:
             self.log.info("Deleting job: %s", job_id)
             self.hook.connection.begin_delete_job(job_id).result()

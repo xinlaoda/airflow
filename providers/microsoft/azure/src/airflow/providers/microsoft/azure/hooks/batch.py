@@ -18,15 +18,15 @@
 from __future__ import annotations
 
 import time
-from datetime import timedelta
 from functools import cached_property
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from azure.batch import BatchClient, models as batch_models
 from azure.core.credentials import AzureNamedKeyCredential
 from azure.core.exceptions import ResourceExistsError
 
-from airflow.providers.common.compat.sdk import AirflowException, BaseHook, timezone
+from airflow.providers.common.compat.sdk import AirflowException, BaseHook
 from airflow.providers.microsoft.azure.utils import (
     add_managed_identity_connection_widgets,
     get_field,
@@ -342,21 +342,55 @@ class AzureBatchHook(BaseHook):
         :param job_id: A string that identifies the given job
         :param task: The task to add
         """
+        self.create_task_if_not_exists(job_id, task)
+
+    def create_task_if_not_exists(self, job_id: str, task: BatchTaskCreateOptions) -> bool:
+        """Submit a task and return whether this call created it, rather than finding an existing task."""
         try:
             self.connection.create_task(job_id, task)
         except ResourceExistsError:
             self.log.info("Task %s already exists", task.id)
+            return False
+        return True
 
-    def wait_for_job_tasks_to_complete(self, job_id: str, timeout: int) -> list[batch_models.BatchTask]:
+    def terminate_task(self, job_id: str, task_id: str) -> None:
+        """Terminate one task without terminating its job."""
+        self.connection.terminate_task(job_id, task_id)
+        self.log.info("Terminated Azure Batch task %s in job %s", task_id, job_id)
+
+    def get_job_tasks(self, job_id: str, task_id: str | None = None) -> list[batch_models.BatchTask]:
+        """Fetch all tasks in a job, or just the requested task for a shared job."""
+        if task_id is None:
+            return list(self.connection.list_tasks(job_id))
+
+        task = self.connection.get_task(job_id, task_id)
+        # Batch preserves the original spelling of task IDs but matches them case-insensitively.
+        if task is None or not task.id or task.id.casefold() != task_id.casefold():
+            raise RuntimeError(f"Azure Batch did not return task {task_id} in job {job_id}")
+        if task.state == batch_models.BatchTaskState.COMPLETED:
+            info = task.execution_info
+            if info is None or info.result not in (
+                batch_models.BatchTaskExecutionResult.SUCCESS,
+                batch_models.BatchTaskExecutionResult.FAILURE,
+            ):
+                raise RuntimeError(
+                    f"Azure Batch task {task_id} in job {job_id} has no known execution result"
+                )
+        return [task]
+
+    def wait_for_job_tasks_to_complete(
+        self, job_id: str, timeout: int, *, task_id: str | None = None
+    ) -> list[batch_models.BatchTask]:
         """
         Wait for tasks in a particular job to complete.
 
         :param job_id: A string that identifies the job
         :param timeout: The amount of time to wait before timing out in minutes
+        :param task_id: If supplied, wait only for this task.
         """
-        timeout_time = timezone.utcnow() + timedelta(minutes=timeout)
-        while timezone.utcnow() < timeout_time:
-            tasks = list(self.connection.list_tasks(job_id))
+        deadline = monotonic() + timeout * 60
+        while monotonic() < deadline:
+            tasks = self.get_job_tasks(job_id, task_id)
 
             incomplete_tasks = [task for task in tasks if task.state != batch_models.BatchTaskState.COMPLETED]
             if not incomplete_tasks:

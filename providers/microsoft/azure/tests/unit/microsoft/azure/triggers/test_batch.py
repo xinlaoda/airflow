@@ -21,8 +21,10 @@ import time
 from unittest import mock
 
 import pytest
-from azure.batch import models as batch_models
+from azure.batch import BatchClient, models as batch_models
+from azure.core.exceptions import ResourceNotFoundError
 
+from airflow.providers.microsoft.azure.hooks.batch import AzureBatchHook
 from airflow.providers.microsoft.azure.triggers.batch import AzureBatchTrigger
 from airflow.triggers.base import TriggerEvent
 
@@ -52,6 +54,57 @@ class TestAzureBatchTrigger:
             "poll_interval": POKE_INTERVAL,
             "end_time": BATCH_END_TIME,
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("final_task", "expected_status"),
+        [
+            (
+                batch_models.BatchTask(
+                    {"id": "Mine", "state": "completed", "executionInfo": {"result": "success"}}
+                ),
+                "success",
+            ),
+            (
+                batch_models.BatchTask(
+                    {"id": "mine", "state": "completed", "executionInfo": {"result": "failure"}}
+                ),
+                "error",
+            ),
+            (batch_models.BatchTask({"id": "mine", "state": "running"}), "timeout"),
+            (ResourceNotFoundError("No such task"), "error"),
+        ],
+    )
+    @mock.patch(f"{MODULE}.triggers.batch.time", autospec=True)
+    @mock.patch.object(AzureBatchHook, "get_conn", autospec=True)
+    async def test_restored_trigger_polls_only_own_task_through_final_check(
+        self, mock_get_conn, mock_time, final_task, expected_status
+    ):
+        client = mock_get_conn.return_value = mock.create_autospec(BatchClient, instance=True)
+        client.get_task.side_effect = [batch_models.BatchTask({"id": "Mine", "state": "running"}), final_task]
+        mock_time.time.side_effect = [0, 11]
+        trigger = AzureBatchTrigger(
+            job_id=JOB_ID,
+            azure_batch_conn_id=AZURE_BATCH_CONN_ID,
+            end_time=10,
+            poll_interval=0,
+            batch_task_id="mine",
+        )
+        _, kwargs = trigger.serialize()
+        restored = AzureBatchTrigger(**kwargs)
+        restored.task_id = "airflow_task"
+
+        (event,) = [event async for event in restored.run()]
+
+        assert event.payload["status"] == expected_status
+        if isinstance(final_task, ResourceNotFoundError):
+            assert "No such task" in event.payload["message"]
+        elif expected_status == "error":
+            assert event.payload["failed_tasks"] == ["mine"]
+        else:
+            assert "mine" in event.payload["message"]
+        assert client.get_task.call_args_list == [mock.call(JOB_ID, "mine")] * 2
+        client.list_tasks.assert_not_called()
 
     def test_build_trigger_event_success(self):
         completed_task = mock.MagicMock(spec=batch_models.BatchTask)
